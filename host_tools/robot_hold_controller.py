@@ -24,7 +24,12 @@ from robot_controller import (
 )
 
 
-WINDOW_SIZE = (760, 560)
+WINDOW_HEIGHT = 280
+DIVIDER_X = 335
+VALUE_X = 160
+CONTROLS_X = 355
+RIGHT_MARGIN = 20
+STATUS_INTERVAL = 0.5
 BACKGROUND = (24, 29, 38)
 TEXT = (230, 235, 242)
 MUTED = (160, 172, 190)
@@ -33,6 +38,16 @@ MOVING = (222, 157, 55)
 STOPPED = (210, 72, 72)
 MANUAL = "MANUAL"
 CRUISE = "CRUISE"
+CONTROLS = (
+    "W/S or arrows   forward/back",
+    "A/D or arrows   arc turn",
+    "Q/E   spin left/right",
+    "Space   immediate stop",
+    "Tab   MANUAL / CRUISE",
+    "+ / -   change PWM",
+    "R   reset encoders",
+    "Esc   stop and exit",
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -209,65 +224,78 @@ def pwm_command(left: int, right: int) -> str:
     return "S" if left == 0 and right == 0 else f"M {left} {right}"
 
 
+def parse_status(line: str) -> dict[str, str] | None:
+    if not line.startswith("STATUS "):
+        return None
+    values = {}
+    for field in line.split()[1:]:
+        if "=" in field:
+            key, value = field.split("=", 1)
+            values[key] = value
+    return values
+
+
+def direction_from_pwm(telemetry: dict[str, str]) -> str:
+    """Describe the direction commanded by Arduino, not measured travel."""
+    try:
+        left = int(telemetry["LEFT_PWM"])
+        right = int(telemetry["RIGHT_PWM"])
+    except (KeyError, ValueError):
+        return "—"
+
+    if left == right == 0:
+        return "STOP"
+    if left >= 0 and right >= 0:
+        if left == right:
+            return "FORWARD"
+        return "FORWARD LEFT" if right > left else "FORWARD RIGHT"
+    if left <= 0 and right <= 0:
+        if left == right:
+            return "BACKWARD"
+        return "BACKWARD LEFT" if right > left else "BACKWARD RIGHT"
+    return "SPIN LEFT" if right > left else "SPIN RIGHT"
+
+
 def draw_window(
     screen,
     title_font,
     font,
     small_font,
     control_mode: str,
-    cruise_action: str | None,
     active_command: str,
     pwm: int,
     turn_ratio: float,
-    watchdog_ms: int,
     port_name: str,
-    last_message: str,
+    telemetry: dict[str, str],
 ) -> None:
     screen.fill(BACKGROUND)
-    moving = active_command != "S"
-    status_color = MOVING if moving else STOPPED
-    status_text = active_command if moving else "STOP"
 
-    lines = [
-        (title_font, "Tracked Robot Controller", TEXT),
-        (
-            font,
-            f"MODE: {control_mode}    [Tab to switch]",
-            SAFE if control_mode == MANUAL else MOVING,
-        ),
-        (title_font, status_text, status_color),
-        (font, "W / Up       forward", TEXT),
-        (font, "S / Down     backward", TEXT),
-        (font, "A / Left     arc left", TEXT),
-        (font, "D / Right    arc right", TEXT),
-        (font, "Q / E        spin left / spin right", TEXT),
-        (
-            small_font,
-            "MANUAL: hold keys   |   CRUISE: press once; direction stays active",
-            MUTED,
-        ),
-        (font, "Space        emergency stop", TEXT),
-        (font, "+ / -        change PWM", TEXT),
-        (font, "Esc          stop and exit", TEXT),
-        (
-            small_font,
-            f"PWM={pwm}  inner={round(pwm * turn_ratio)}  "
-            f"watchdog={watchdog_ms} ms  port={port_name}",
-            SAFE,
-        ),
-        (small_font, f"Arduino: {last_message}", MUTED),
-        (
-            small_font,
-            f"Cruise command: {cruise_action or 'STOPPED'}",
-            MUTED,
-        ),
-    ]
+    def label(value: str, x: int, y: int, color=MUTED, current_font=small_font) -> None:
+        screen.blit(current_font.render(value, True, color), (x, y))
 
-    y = 24
-    for current_font, text, color in lines:
-        surface = current_font.render(text, True, color)
-        screen.blit(surface, (28, y))
-        y += surface.get_height() + 12
+    def field(key: str, value: str, x: int, y: int, value_x: int, color=TEXT) -> None:
+        label(f"{key}:", x, y)
+        label(value, value_x, y, color)
+
+    label("Tracked Robot Controller", 18, 12, TEXT, title_font)
+    pygame.draw.line(screen, (55, 64, 77), (18, 49), (screen.get_width() - 18, 49), 1)
+    pygame.draw.line(screen, (55, 64, 77), (DIVIDER_X, 62), (DIVIDER_X, 258), 1)
+
+    direction = direction_from_pwm(telemetry)
+    rows = (65, 88, 111, 134, 157, 180, 203, 226, 249)
+    field("Mode", control_mode, 18, rows[0], VALUE_X, SAFE if control_mode == MANUAL else MOVING)
+    field("Direction (PWM)", direction, 18, rows[1], VALUE_X, STOPPED if direction == "STOP" else MOVING)
+    field("Command", active_command, 18, rows[2], VALUE_X)
+    field("Left PWM", telemetry.get("LEFT_PWM", "—"), 18, rows[3], VALUE_X)
+    field("Right PWM", telemetry.get("RIGHT_PWM", "—"), 18, rows[4], VALUE_X)
+    field("Set PWM", f"{pwm} / inner {round(pwm * turn_ratio)}", 18, rows[5], VALUE_X)
+    field("Port", port_name[:18], 18, rows[6], VALUE_X)
+    field("Left encoder", f"{telemetry.get('LEFT_TICKS', '—')} ticks", 18, rows[7], VALUE_X)
+    field("Right encoder", f"{telemetry.get('RIGHT_TICKS', '—')} ticks", 18, rows[8], VALUE_X)
+
+    label("CONTROLS", CONTROLS_X, 65, TEXT, font)
+    for index, control in enumerate(CONTROLS):
+        label(control, CONTROLS_X, 96 + 19 * index)
 
     pygame.display.flip()
 
@@ -287,11 +315,16 @@ def run_controller(
     time.sleep(0.1)
 
     pygame.init()
-    screen = pygame.display.set_mode(WINDOW_SIZE)
+    title_font = pygame.font.Font(None, 34)
+    font = pygame.font.Font(None, 26)
+    small_font = pygame.font.Font(None, 20)
+    window_width = (
+        CONTROLS_X
+        + max(small_font.size(control)[0] for control in CONTROLS)
+        + RIGHT_MARGIN
+    )
+    screen = pygame.display.set_mode((window_width, WINDOW_HEIGHT))
     pygame.display.set_caption("Tracked Robot Controller")
-    title_font = pygame.font.Font(None, 38)
-    font = pygame.font.Font(None, 30)
-    small_font = pygame.font.Font(None, 22)
     clock = pygame.time.Clock()
 
     active_command = "S"
@@ -299,10 +332,12 @@ def run_controller(
     current_left = 0.0
     current_right = 0.0
     next_heartbeat = time.monotonic()
+    next_status_request = time.monotonic()
     previous_tick = time.monotonic()
-    last_message = "connected; motors stopped"
     control_mode = MANUAL
     cruise_action: str | None = None
+    telemetry: dict[str, str] = {}
+    last_status_at: float | None = None
     running = True
 
     try:
@@ -320,7 +355,6 @@ def run_controller(
                         control_mode = CRUISE if control_mode == MANUAL else MANUAL
                         cruise_action = None
                         emergency_stop_requested = True
-                        last_message = f"mode changed to {control_mode}; STOP sent"
                     elif event.key == pygame.K_SPACE:
                         cruise_action = None
                         emergency_stop_requested = True
@@ -375,25 +409,41 @@ def run_controller(
                 send_command(connection, active_command)
                 sent_command = active_command
                 next_heartbeat = now + heartbeat
-                last_message = "STOP sent" if active_command == "S" else active_command
+
+            if now >= next_status_request:
+                send_command(connection, "STATUS")
+                next_status_request = now + STATUS_INTERVAL
 
             for line in read_lines(connection):
-                if not line.startswith("OK M LEFT="):
-                    last_message = line
+                status = parse_status(line)
+                if status is not None:
+                    telemetry.update(status)
+                    last_status_at = time.monotonic()
+                elif line.startswith("ENC "):
+                    fields = dict(field.split("=", 1) for field in line.split()[1:] if "=" in field)
+                    if "LEFT" in fields:
+                        telemetry["LEFT_TICKS"] = fields["LEFT"]
+                    if "RIGHT" in fields:
+                        telemetry["RIGHT_TICKS"] = fields["RIGHT"]
+                elif line.startswith(("ERR ", "FAULT")):
+                    print(f"Arduino: {line}")
 
+            visible_telemetry = (
+                telemetry
+                if last_status_at is not None and now - last_status_at <= 1.5
+                else {}
+            )
             draw_window(
                 screen,
                 title_font,
                 font,
                 small_font,
                 control_mode,
-                cruise_action,
                 active_command,
                 pwm,
                 turn_ratio,
-                watchdog_ms,
                 port_name,
-                last_message,
+                visible_telemetry,
             )
             clock.tick(60)
     finally:
